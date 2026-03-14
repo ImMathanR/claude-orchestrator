@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Thin REST API wrapper around Taskwarrior.
+
+Endpoints:
+  GET  /tasks              — list tasks (optional ?filter=project:tas+priority:H)
+  GET  /tasks/<id>         — get single task
+  POST /tasks              — add task (JSON body: {description, project?, priority?, tags?})
+  PUT  /tasks/<id>         — modify task (JSON body with fields to change)
+  POST /tasks/<id>/done    — mark task done
+  POST /tasks/<id>/start   — start task
+  POST /tasks/<id>/stop    — stop task
+  DELETE /tasks/<id>       — delete task
+  GET  /projects           — list all projects
+  GET  /tags               — list all tags
+
+Run: task-api [--port 8278]
+"""
+import json
+import subprocess
+import sys
+from flask import Flask, jsonify, request
+
+app = Flask(__name__)
+
+def run_task(*args, input_data=None):
+    """Run a taskwarrior command and return (returncode, stdout, stderr)."""
+    cmd = ["task", "rc.confirmation=off", "rc.bulk=0"] + list(args)
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        input=input_data,
+    )
+    return result.returncode, result.stdout, result.stderr
+
+def export_tasks(filter_str=""):
+    """Export tasks as JSON."""
+    args = ["export"]
+    if filter_str:
+        args = filter_str.split() + args
+    rc, stdout, _ = run_task(*args)
+    if rc != 0:
+        return []
+    try:
+        return json.loads(stdout) if stdout.strip() else []
+    except json.JSONDecodeError:
+        return []
+
+@app.route("/tasks", methods=["GET"])
+def list_tasks():
+    """List tasks. Use ?filter=... for Taskwarrior filter expressions."""
+    filter_str = request.args.get("filter", "status:pending")
+    tasks = export_tasks(filter_str)
+    return jsonify({"tasks": tasks, "count": len(tasks)})
+
+@app.route("/tasks/<int:task_id>", methods=["GET"])
+def get_task(task_id):
+    """Get a single task by ID."""
+    tasks = export_tasks(str(task_id))
+    if not tasks:
+        return jsonify({"error": "Task not found"}), 404
+    return jsonify(tasks[0])
+
+@app.route("/tasks", methods=["POST"])
+def add_task():
+    """Add a new task. JSON body: {description, project?, priority?, tags?, due?}"""
+    data = request.get_json(force=True)
+    if not data or "description" not in data:
+        return jsonify({"error": "description is required"}), 400
+
+    args = ["add", data["description"]]
+    if "project" in data:
+        args.append(f"project:{data['project']}")
+    if "priority" in data:
+        args.append(f"priority:{data['priority']}")
+    if "due" in data:
+        args.append(f"due:{data['due']}")
+    if "tags" in data:
+        for tag in data["tags"]:
+            args.append(f"+{tag}")
+    if "depends" in data:
+        args.append(f"depends:{data['depends']}")
+
+    rc, stdout, stderr = run_task(*args)
+    if rc != 0:
+        return jsonify({"error": stderr.strip()}), 500
+
+    # Extract the new task ID from output like "Created task 4."
+    import re
+    match = re.search(r"Created task (\d+)", stdout)
+    task_id = int(match.group(1)) if match else None
+
+    return jsonify({"ok": True, "id": task_id, "message": stdout.strip()}), 201
+
+@app.route("/tasks/<int:task_id>", methods=["PUT"])
+def modify_task(task_id):
+    """Modify a task. JSON body with fields to change."""
+    data = request.get_json(force=True)
+    if not data:
+        return jsonify({"error": "No modifications provided"}), 400
+
+    args = [str(task_id), "modify"]
+    if "description" in data:
+        args.append(data["description"])
+    if "project" in data:
+        args.append(f"project:{data['project']}")
+    if "priority" in data:
+        args.append(f"priority:{data['priority']}")
+    if "due" in data:
+        args.append(f"due:{data['due']}")
+    if "tags_add" in data:
+        for tag in data["tags_add"]:
+            args.append(f"+{tag}")
+    if "tags_remove" in data:
+        for tag in data["tags_remove"]:
+            args.append(f"-{tag}")
+    if "depends" in data:
+        args.append(f"depends:{data['depends']}")
+
+    rc, stdout, stderr = run_task(*args)
+    if rc != 0:
+        return jsonify({"error": stderr.strip()}), 500
+    return jsonify({"ok": True, "message": stdout.strip()})
+
+@app.route("/tasks/<int:task_id>/done", methods=["POST"])
+def done_task(task_id):
+    """Mark a task as done."""
+    rc, stdout, stderr = run_task(str(task_id), "done")
+    if rc != 0:
+        return jsonify({"error": stderr.strip()}), 500
+    return jsonify({"ok": True, "message": stdout.strip()})
+
+@app.route("/tasks/<int:task_id>/start", methods=["POST"])
+def start_task(task_id):
+    """Start a task (set active)."""
+    rc, stdout, stderr = run_task(str(task_id), "start")
+    if rc != 0:
+        return jsonify({"error": stderr.strip()}), 500
+    return jsonify({"ok": True, "message": stdout.strip()})
+
+@app.route("/tasks/<int:task_id>/stop", methods=["POST"])
+def stop_task(task_id):
+    """Stop a task."""
+    rc, stdout, stderr = run_task(str(task_id), "stop")
+    if rc != 0:
+        return jsonify({"error": stderr.strip()}), 500
+    return jsonify({"ok": True, "message": stdout.strip()})
+
+@app.route("/tasks/<int:task_id>", methods=["DELETE"])
+def delete_task(task_id):
+    """Delete a task."""
+    rc, stdout, stderr = run_task(str(task_id), "delete")
+    if rc != 0:
+        return jsonify({"error": stderr.strip()}), 500
+    return jsonify({"ok": True, "message": stdout.strip()})
+
+@app.route("/tasks/<int:task_id>/annotate", methods=["POST"])
+def annotate_task(task_id):
+    """Add an annotation to a task. JSON body: {text}"""
+    data = request.get_json(force=True)
+    if not data or "text" not in data:
+        return jsonify({"error": "text is required"}), 400
+    rc, stdout, stderr = run_task(str(task_id), "annotate", data["text"])
+    if rc != 0:
+        return jsonify({"error": stderr.strip()}), 500
+    return jsonify({"ok": True, "message": stdout.strip()})
+
+@app.route("/projects", methods=["GET"])
+def list_projects():
+    """List all projects."""
+    rc, stdout, _ = run_task("_projects")
+    if rc != 0:
+        return jsonify({"projects": []})
+    projects = [p.strip() for p in stdout.strip().split("\n") if p.strip()]
+    return jsonify({"projects": projects})
+
+@app.route("/tags", methods=["GET"])
+def list_tags():
+    """List all tags."""
+    rc, stdout, _ = run_task("_tags")
+    if rc != 0:
+        return jsonify({"tags": []})
+    tags = [t.strip() for t in stdout.strip().split("\n") if t.strip()]
+    return jsonify({"tags": tags})
+
+@app.route("/", methods=["GET"])
+def index():
+    """API info."""
+    return jsonify({
+        "name": "task-api",
+        "version": "1.0",
+        "endpoints": [
+            "GET  /tasks              — list tasks (?filter=...)",
+            "GET  /tasks/<id>         — get task",
+            "POST /tasks              — add task",
+            "PUT  /tasks/<id>         — modify task",
+            "POST /tasks/<id>/done    — complete task",
+            "POST /tasks/<id>/start   — start task",
+            "POST /tasks/<id>/stop    — stop task",
+            "DELETE /tasks/<id>       — delete task",
+            "POST /tasks/<id>/annotate — add annotation",
+            "GET  /projects           — list projects",
+            "GET  /tags               — list tags",
+        ],
+    })
+
+if __name__ == "__main__":
+    port = 8278
+    if "--port" in sys.argv:
+        idx = sys.argv.index("--port")
+        port = int(sys.argv[idx + 1])
+    print(f"task-api running on http://localhost:{port}")
+    app.run(host="127.0.0.1", port=port, debug=False)

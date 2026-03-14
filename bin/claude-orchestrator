@@ -1,0 +1,317 @@
+#!/bin/bash
+# ── Claude Orchestrator ──────────────────────────────────────────
+# Parent Claude spawns/monitors/kills child Claude workers in tmux.
+# Integrates with Taskwarrior for task tracking.
+#
+# Usage:
+#   claude-orchestrator spawn <task-id>          — spawn a worker for a task
+#   claude-orchestrator send <task-id> "message" — send input to a worker
+#   claude-orchestrator status <task-id>         — check worker output
+#   claude-orchestrator status-all               — check all workers
+#   claude-orchestrator kill <task-id>           — kill a worker
+#   claude-orchestrator kill-all                 — kill all workers
+#   claude-orchestrator list                     — list active workers
+#   claude-orchestrator attach <task-id>         — attach to a worker
+#   claude-orchestrator log <task-id>            — full scrollback of a worker
+
+set -euo pipefail
+
+WORKER_PREFIX="cw"  # claude-worker
+WORKSPACE_BASE="$HOME/workspace"
+LOG_DIR="$HOME/.claude/worker-logs"
+mkdir -p "$LOG_DIR"
+
+# ── Helpers ──
+
+worker_session_name() {
+    echo "${WORKER_PREFIX}-${1}"
+}
+
+task_description() {
+    task "$1" export 2>/dev/null | python3 -c "import sys,json; t=json.load(sys.stdin); print(t[0]['description'] if t else '')" 2>/dev/null
+}
+
+task_project() {
+    task "$1" export 2>/dev/null | python3 -c "import sys,json; t=json.load(sys.stdin); print(t[0].get('project','') if t else '')" 2>/dev/null
+}
+
+task_tags() {
+    task "$1" export 2>/dev/null | python3 -c "import sys,json; t=json.load(sys.stdin); print(' '.join(t[0].get('tags',[])) if t else '')" 2>/dev/null
+}
+
+worker_is_running() {
+    tmux has-session -t "$(worker_session_name "$1")" 2>/dev/null
+}
+
+# ── Commands ──
+
+cmd_spawn() {
+    local task_id="$1"
+    local session_name
+    session_name="$(worker_session_name "$task_id")"
+
+    if worker_is_running "$task_id"; then
+        echo "Worker for task $task_id already running (session: $session_name)"
+        return 1
+    fi
+
+    local desc project
+    desc="$(task_description "$task_id")"
+    project="$(task_project "$task_id")"
+
+    if [ -z "$desc" ]; then
+        echo "Task $task_id not found or has no description"
+        return 1
+    fi
+
+    # Determine working directory
+    local work_dir="$WORKSPACE_BASE"
+    if [ -n "$project" ]; then
+        work_dir="$WORKSPACE_BASE/$project"
+        mkdir -p "$work_dir"
+    fi
+
+    echo "Spawning worker for task $task_id: $desc"
+    echo "  Session: $session_name"
+    echo "  Dir:     $work_dir"
+
+    # Create tmux session with large viewport
+    tmux new-session -d -s "$session_name" -x 200 -y 50 -c "$work_dir"
+
+    # Launch Claude Code
+    tmux send-keys -t "$session_name" "cd $work_dir && claude --dangerously-skip-permissions" Enter
+
+    # Wait for Claude to boot
+    sleep 5
+
+    # Send the task
+    tmux send-keys -t "$session_name" "$desc" Enter
+
+    # Mark task as started in Taskwarrior
+    task "$task_id" start 2>/dev/null || true
+    task "$task_id" annotate "Worker spawned in tmux session: $session_name" 2>/dev/null || true
+
+    echo "Worker spawned. Monitor with: claude-orchestrator status $task_id"
+}
+
+cmd_send() {
+    local task_id="$1"
+    shift
+    local message="$*"
+    local session_name
+    session_name="$(worker_session_name "$task_id")"
+
+    if ! worker_is_running "$task_id"; then
+        echo "No worker running for task $task_id"
+        return 1
+    fi
+
+    tmux send-keys -t "$session_name" "$message" Enter
+    echo "Sent to worker $task_id: $message"
+}
+
+cmd_status() {
+    local task_id="$1"
+    local lines="${2:-30}"
+    local session_name
+    session_name="$(worker_session_name "$task_id")"
+
+    if ! worker_is_running "$task_id"; then
+        echo "No worker running for task $task_id"
+        return 1
+    fi
+
+    local desc
+    desc="$(task_description "$task_id")"
+    echo "── Task $task_id: $desc ──"
+    echo ""
+    tmux capture-pane -t "$session_name" -p -S -"$lines" | tail -"$lines"
+}
+
+cmd_status_all() {
+    local sessions
+    sessions="$(tmux list-sessions -F '#{session_name}' 2>/dev/null | grep "^${WORKER_PREFIX}-" || true)"
+
+    if [ -z "$sessions" ]; then
+        echo "No active workers."
+        return 0
+    fi
+
+    for session in $sessions; do
+        local task_id="${session#${WORKER_PREFIX}-}"
+        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        cmd_status "$task_id" 10
+        echo ""
+    done
+}
+
+cmd_kill() {
+    local task_id="$1"
+    local session_name
+    session_name="$(worker_session_name "$task_id")"
+
+    if ! worker_is_running "$task_id"; then
+        echo "No worker running for task $task_id"
+        return 1
+    fi
+
+    # Save final output before killing
+    local log_file="$LOG_DIR/task-${task_id}-$(date +%Y%m%d-%H%M%S).log"
+    tmux capture-pane -t "$session_name" -p -S - > "$log_file" 2>/dev/null || true
+
+    tmux kill-session -t "$session_name"
+    task "$task_id" stop 2>/dev/null || true
+    task "$task_id" annotate "Worker stopped. Log saved: $log_file" 2>/dev/null || true
+
+    echo "Worker for task $task_id killed. Log: $log_file"
+}
+
+cmd_kill_all() {
+    local sessions
+    sessions="$(tmux list-sessions -F '#{session_name}' 2>/dev/null | grep "^${WORKER_PREFIX}-" || true)"
+
+    if [ -z "$sessions" ]; then
+        echo "No active workers."
+        return 0
+    fi
+
+    for session in $sessions; do
+        local task_id="${session#${WORKER_PREFIX}-}"
+        cmd_kill "$task_id"
+    done
+}
+
+cmd_list() {
+    local sessions
+    sessions="$(tmux list-sessions -F '#{session_name}' 2>/dev/null | grep "^${WORKER_PREFIX}-" || true)"
+
+    if [ -z "$sessions" ]; then
+        echo "No active workers."
+        return 0
+    fi
+
+    printf "%-12s %-8s %s\n" "SESSION" "TASK" "DESCRIPTION"
+    printf "%-12s %-8s %s\n" "-------" "----" "-----------"
+    for session in $sessions; do
+        local task_id="${session#${WORKER_PREFIX}-}"
+        local desc
+        desc="$(task_description "$task_id")"
+        printf "%-12s %-8s %s\n" "$session" "$task_id" "$desc"
+    done
+}
+
+cmd_attach() {
+    local task_id="$1"
+    local session_name
+    session_name="$(worker_session_name "$task_id")"
+
+    if ! worker_is_running "$task_id"; then
+        echo "No worker running for task $task_id"
+        return 1
+    fi
+
+    tmux attach-session -t "$session_name"
+}
+
+cmd_log() {
+    local task_id="$1"
+    local session_name
+    session_name="$(worker_session_name "$task_id")"
+
+    if ! worker_is_running "$task_id"; then
+        # Check for saved logs
+        local latest_log
+        latest_log="$(ls -t "$LOG_DIR"/task-"${task_id}"-*.log 2>/dev/null | head -1)"
+        if [ -n "$latest_log" ]; then
+            echo "Worker not running. Showing saved log: $latest_log"
+            cat "$latest_log"
+        else
+            echo "No worker running and no saved logs for task $task_id"
+        fi
+        return 0
+    fi
+
+    tmux capture-pane -t "$session_name" -p -S -
+}
+
+cmd_done() {
+    local task_id="$1"
+
+    # Kill worker if running
+    if worker_is_running "$task_id"; then
+        cmd_kill "$task_id"
+    fi
+
+    # Mark task done
+    task "$task_id" done
+    echo "Task $task_id marked as done."
+}
+
+# ── Main ──
+
+case "${1:-help}" in
+    spawn)
+        [ -z "${2:-}" ] && { echo "Usage: claude-orchestrator spawn <task-id>"; exit 1; }
+        cmd_spawn "$2"
+        ;;
+    send)
+        [ -z "${2:-}" ] && { echo "Usage: claude-orchestrator send <task-id> \"message\""; exit 1; }
+        task_id="$2"; shift 2
+        cmd_send "$task_id" "$@"
+        ;;
+    status)
+        [ -z "${2:-}" ] && { echo "Usage: claude-orchestrator status <task-id> [lines]"; exit 1; }
+        cmd_status "$2" "${3:-30}"
+        ;;
+    status-all)
+        cmd_status_all
+        ;;
+    kill)
+        [ -z "${2:-}" ] && { echo "Usage: claude-orchestrator kill <task-id>"; exit 1; }
+        cmd_kill "$2"
+        ;;
+    kill-all)
+        cmd_kill_all
+        ;;
+    list)
+        cmd_list
+        ;;
+    attach)
+        [ -z "${2:-}" ] && { echo "Usage: claude-orchestrator attach <task-id>"; exit 1; }
+        cmd_attach "$2"
+        ;;
+    log)
+        [ -z "${2:-}" ] && { echo "Usage: claude-orchestrator log <task-id>"; exit 1; }
+        cmd_log "$2"
+        ;;
+    done)
+        [ -z "${2:-}" ] && { echo "Usage: claude-orchestrator done <task-id>"; exit 1; }
+        cmd_done "$2"
+        ;;
+    help|--help|-h)
+        echo "Claude Orchestrator — spawn and manage child Claude workers"
+        echo ""
+        echo "Usage:"
+        echo "  claude-orchestrator spawn <task-id>            Spawn a worker for a task"
+        echo "  claude-orchestrator send <task-id> \"message\"   Send input to a worker"
+        echo "  claude-orchestrator status <task-id> [lines]   Check worker output (default 30 lines)"
+        echo "  claude-orchestrator status-all                 Check all workers"
+        echo "  claude-orchestrator list                       List active workers"
+        echo "  claude-orchestrator attach <task-id>           Attach to a worker (detach: Ctrl+a d)"
+        echo "  claude-orchestrator log <task-id>              Full scrollback / saved log"
+        echo "  claude-orchestrator kill <task-id>             Kill a worker"
+        echo "  claude-orchestrator kill-all                   Kill all workers"
+        echo "  claude-orchestrator done <task-id>             Kill worker + mark task done"
+        echo ""
+        echo "Workflow:"
+        echo "  1. task add 'Build landing page' project:web +feature"
+        echo "  2. claude-orchestrator spawn 5"
+        echo "  3. claude-orchestrator status 5"
+        echo "  4. claude-orchestrator send 5 'use React instead of Vue'"
+        echo "  5. claude-orchestrator done 5"
+        ;;
+    *)
+        echo "Unknown command: $1 (try --help)"
+        exit 1
+        ;;
+esac
